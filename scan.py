@@ -335,9 +335,9 @@ def raster_marks(im, words):
     # 盤面：上下兩條一樣長的橫線
     n, _, st, _ = cv2.connectedComponentsWithStats(cv2.morphologyEx(
         cv2.dilate(faint, np.ones((3, 1), np.uint8)), cv2.MORPH_OPEN, np.ones((1, 40), np.uint8)))
-    seg = [tuple(int(v) for v in s[:4]) for s in st[1:] if 80 < s[2] < 210 and s[3] < 12 and 0.33 * W < s[0] < 0.6 * W]
+    seg = [tuple(int(v) for v in s[:4]) for s in st[1:] if 80 < s[2] < 210 and s[3] < 12 and 0.28 * W < s[0] < 0.6 * W]
     panels = [(a[0], a[1], a[0] + a[2], b[1] + b[3]) for a in seg for b in seg
-              if 38 < b[1] - a[1] < 70 and abs(a[0] - b[0]) < 10 and abs(a[2] - b[2]) < 14]
+              if 38 < b[1] - a[1] < 95 and 0.3 < (b[1] - a[1]) / a[2] < 0.52 and abs(a[0] - b[0]) < 10 and abs(a[2] - b[2]) < 14]
     # 框線斷掉時，用框內左上角的 VCR / SWG 字補
     for t, x0, y0, x1, y1 in words:
         if re.search('VCR|SWG|SVG', t) and 0.33 * W < x0 < 0.6 * W and y1 - y0 < 30 \
@@ -347,16 +347,27 @@ def raster_marks(im, words):
     hsv = cv2.cvtColor(im, cv2.COLOR_BGR2HSV)
     ink[cv2.dilate((hsv[..., 1] > 90).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0] = 0      # 彩色筆跡
 
+    tall = [y1 - y0 for t, _, y0, _, y1 in words if re.search(r'SUS\s?\d{3}', t)]
+    q = float(np.median(tall)) / 39 if tall else 1.0         # 字的大小，1 = 一般圖面
+
+    # 流量、管徑那些印刷字先塗掉，不然下一條的字會被當成線圈
+    for t, x0, y0, x1, y1 in words:
+        if re.search(r'LPM|軟管|SUS|[DBC]\.V|^L[B\d]\d$|^\d/\d"|\d/\d"\s?(?:EP|BA|AP)', t):
+            ink[max(0, int(y0)):int(y1), max(0, int(x0)):int(x1)] = 0
+
     def hose(e, end):
         """終點左側、流量字下方那段：線圈橫著切會密集黑白交錯，一般管線不會。"""
         y, x = int(e['y']), e['x']
-        st = ink[y + 30:max(y + 58, min(y + 78, int(end) - 18)), int(x - 0.09 * W):int(x - 0.045 * W)].astype(np.int8)     # 終點字有兩三行時會離線圈比較遠
+        a, b, c = int(30 * q), int(58 * q), int(78 * q)
+        st = ink[y + a:max(y + b, min(y + c, int(min(end, 1e6)) - int(18 * q))), int(x - 0.09 * W):int(x - 0.045 * W)].astype(np.int8)     # 終點字有兩三行時會離線圈比較遠
+        if st.shape[0] < 5 or st.shape[1] < 20:
+            return False
         waves = (np.diff(st, axis=1) == 1).sum(axis=1)
-        return int((waves >= st.shape[1] / 15).sum()) >= 5
+        return int((waves >= st.shape[1] / 15).sum()) >= max(3, 5 * min(q, 1))
     return panels, hose
 
 
-def find_symbols(im):
+def find_symbols(im, widths=()):
     """整頁的調壓閥符號 → [(x, y, 對應的盤面寬, 上框線比例, 下框線比例, 左邊有沒有開關閥)]。和旁邊的開關閥（T 形把手）比，要更像調壓閥。"""
     here = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
     t = cv2.imdecode(np.fromfile(str(here / 'valves.png'), np.uint8), 0)
@@ -366,7 +377,10 @@ def find_symbols(im):
     gray = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
     g = gray[:, x0:int(0.8 * W)]
     hits = []
-    for w in (119, 125, 132, 139):               # 圖面縮放不同，符號大小也不同
+    # 每種圖面縮放不同：頁面上找得到盤面框就照它的寬度，找不到才全部試
+    typical = float(np.median(widths)) if len(widths) else 0
+    scales = [typical * q for q in (0.94, 1, 1.06)] if typical else (106, 112, 119, 125, 132, 139, 147, 156, 166, 177, 188, 199)
+    for w in scales:
         size = [cv2.resize(a, None, fx=w / 509, fy=w / 509, interpolation=cv2.INTER_AREA) for a in (reg, other)]
         a, b = [cv2.matchTemplate(g, q, cv2.TM_CCOEFF_NORMED) for q in size]
         b = cv2.dilate(b, np.ones((5, 5), np.uint8))
@@ -393,9 +407,9 @@ def read_scan(im, words, warn):
     lines = sorted((reader.Line([(x0, y0, x1, y1, tidy(t))]) for t, x0, y0, x1, y1 in words
                     if y1 - y0 < 3 * (x1 - x0) and not re.search('VCR|SWG|SVG', t)), key=lambda l: (l.y, l.words[0][0]))
     panels, coils, regs = [], None, []
-    if W > H:
+    if W > H or any(re.search(r'\d\s?LPM', w[0]) for w in words):      # 直式的 BG 也要找
         found, coils = raster_marks(im, words)
-        for x, y, w, top, bottom, left_valve in find_symbols(im):
+        for x, y, w, top, bottom, left_valve in find_symbols(im, [p[2] - p[0] for p in found]):
             if max(top, bottom) > 0.6:
                 panels.append((x - 0.587 * w, y - 0.234 * w, x + 0.413 * w, y + 0.181 * w))
             else:

@@ -724,6 +724,8 @@ class App(UpdateMixin, _Tk):
             # 自動挑蓋到最少東西的位置；自己拖過的就照拖的
             part, ew, eh = r['parts'][n], e.winfo_reqwidth(), e.winfo_reqheight()
             code = codes_text(rules.price(dict(r, length=self.text(r)), self.book, self.opt)[0]) if n == 0 else ''
+            if code and r['kind'] == '盤前' and r.get('tees') and self.opt.site == '后里':
+                code += '（含 Tee 9 個）'
             tw = bold.measure(code) + 8 if code else 0
             if part.get('pos'):
                 pos, beside = (part['pos'][0] * k, part['pos'][1] * k), part.get('beside', False)
@@ -818,6 +820,8 @@ class App(UpdateMixin, _Tk):
         text, many = self.text(r), len(self.vals[id(r)]) > 1
         items, note = rules.price(dict(r, length=text), self.book, self.opt)
         show = codes_text(items) or ('' if note == '未填米數' else '?')
+        if items and r['kind'] == '盤前' and r.get('tees') and self.opt.site == '后里':
+            show += f'（含 Tee {r["tees"]} 個）'
         if many and n == 0:                          # 幾段加起來算一條，合計寫在第一格
             last = max(self.cv.bbox(w[5])[2] for w in self.boxes if w[0] is r)
             show = f'合計 {rules.billed(text)}M → {show}' if items else show

@@ -5,7 +5,7 @@ import unicodedata
 
 import pymupdf
 
-SIZE = r'(?:\d+/\d+"|\d+"|\d+A|\d+(?:\.\d+)?mm)'
+SIZE = r'(?:\d/\d"|\d+"|\d+A|\d+(?:\.\d+)?mm)'
 # 內連 = VENT（對照表寫 VANT）：Local Supply 區，或來源直接寫 EXH / VENT
 RE_VENT = re.compile(r'^(EXH|VENT|VANT|內連)', re.I)
 RE_VALVE = re.compile(rf'({SIZE})\s*([DBC])\.?V(?:\s*\*\s*(\d+))?(\s*SPARE)?')
@@ -15,6 +15,7 @@ RE_PIPE = re.compile(rf'({SIZE})\s*SUS\d+L\.?\s*(EP|BA|AP)(\s+Coil\s*tube)?', re
 RE_POST = re.compile(rf'({SIZE})\s*(EP|BA|AP|軟管)(?=\s|$)')
 RE_EP = re.compile(rf'({SIZE})(?:\s+(\S.*))?$')
 RE_SRC = re.compile(rf'^(\S.*?)\s+({SIZE})$')
+RE_GAS = re.compile(rf'^(NG|BA|[XP]?CDA|GN2|GO2|[AP](?:N2|O2|He|Ar)|EXH\w*|VENT)\W?(?:\s+{SIZE})?$', re.I)
 
 
 class Line:
@@ -60,7 +61,8 @@ def _nearest_above(items, y, slack):
 
 def vector_marks(page):
     """CAD 線條 → (盤面框 [(x0, y0, x1, y1)], 軟管線圈每一圈的中心 y)"""
-    W, k = page.rect.width, page.rect.width / 1191
+    W, H = page.rect.width, page.rect.height
+    k = W / 1191 if W > H else W / 842           # 直式 BG 的符號比較小
     panels, coils = [], []
     for g in page.get_drawings():
         r, it = g['rect'], g['items']
@@ -76,7 +78,7 @@ def parse_page(page, warn):
     if '點料表' in ''.join(l.text for l in lines):
         return None
     W, H = page.rect.width, page.rect.height
-    panels, coils = vector_marks(page) if W > H else ([], [])
+    panels, coils = vector_marks(page)
     return parse_layout(lines, W, H, panels, coils, warn)
 
 
@@ -85,11 +87,11 @@ def parse_layout(lines, W, H, panels, coils, warn, regs=()):
     text = '\n'.join(l.text for l in lines)
     if not RE_PIPE.search(text):
         return None
-    sg = W < H
-    k = (W / 1191) if not sg else (W / 595)
+    sg = W < H and not re.search(r'\d\s?LPM', text)      # BG 也有直式的，要看內容：BG 每條都寫流量 LPM
+    k = W / 595 if sg else W / 1191 if W > H else W / 842
     pipes, eps, reds, valves, posts, srcs, bare, caps = [], [], [], [], [], [], [], []
     local_y = next((l.y for l in lines if 'Local Supply' in l.text), None)
-    ep_l, ep_r = (0.6 * W, 0.8 * W) if not sg else (0.72 * W, 0.9 * W)
+    ep_l, ep_r = (0.36 * W, 0.86 * W) if not sg else (0.72 * W, 0.9 * W)
     for l in lines:
         if sg and l.y > 0.85 * H:
             continue
@@ -115,9 +117,11 @@ def parse_layout(lines, W, H, panels, coils, warn, regs=()):
         if m and ep_l < l.x_at(m.start()) < ep_r:
             name = (m[2] or '').strip()
             eps.append(dict(x=l.x_at(m.start()), y=l.y, h=l.y1 - l.y, size=m[1], name=name))
-            continue
+            if name or l.x_at(m.start()) > 0.6 * W:
+                continue
         s = t.strip()
-        if l.words[-1][2] < (0.23 if not sg else 0.3) * W:
+        # 圖面緊湊時氣源點會偏右，認得出氣體名稱的放寬到 0.42
+        if l.words[-1][2] < (0.3 if sg else 0.42 if RE_GAS.match(s) else 0.23) * W:
             m = RE_SRC.match(s)
             if m and '\0' not in s:
                 srcs.append(dict(y=l.y, gas=m[1], size=m[2]))
@@ -125,19 +129,22 @@ def parse_layout(lines, W, H, panels, coils, warn, regs=()):
                 srcs.append(dict(y=l.y, gas='INC', size=s.split()[0]))
             elif re.fullmatch(r'(NG|BA|CDA|GN2|GO2|[AP](?:N2|O2|He|Ar)|XCDA)\W?', s, re.I):
                 srcs.append(dict(y=l.y, gas=re.sub(r'\W', '', s), size=''))      # 沒寫管徑的氣源點
-        elif re.fullmatch(SIZE, s) and not sg and l.x_at(0) < ep_l:
+        elif re.fullmatch(SIZE, s) and not sg and l.x_at(0) < 0.6 * W:
             bare.append(dict(x=l.words[0][0], y=l.y, size=s))
     if not eps or not pipes:
         warn('找不到管線或終點')
         return None
-    # 終點左緣是同一欄；欄外的尺寸字不是終點
-    col = sorted(e['x'] for e in eps)[len(eps) // 2]
-    eps = sorted((e for e in eps if abs(e['x'] - col) < 25 * k), key=lambda e: e['y'])
+    # 終點左緣是同一欄，但每種版面位置不同：挑「有寫編號」最多的那一欄，都沒寫就挑最多、最右邊的
+    near = lambda x: [e for e in eps if abs(e['x'] - x) < 25 * k]
+    named = lambda e: bool(re.match(r'[A-Za-z]{2,}\w*-|Main', e['name']))
+    col = max((e['x'] for e in eps), key=lambda x: (sum(map(named, near(x))), len(near(x)), x))
+    eps = sorted(near(col), key=lambda e: e['y'])
+    bare = [b for b in bare if abs(b['x'] - col) > 25 * k]
     pipes.sort(key=lambda p: p['y'])
     # 氣體那行認不出來時，從正下方的點位編號判斷（A3-2-GO2-L10-…），不然會默默歸到上一個氣體
     for l in lines:
         m = re.match(r'^\S*?-([A-Z][A-Za-z0-9]*)-?L\d+-\S', l.text)
-        if m and not sg and l.words[-1][2] < 0.23 * W and not (local_y and l.y > local_y) \
+        if m and not sg and l.words[-1][2] < 0.42 * W and not (local_y and l.y > local_y) \
                 and not any(0 < l.y - s['y'] < 32 * k for s in srcs):
             g = {'DA': 'CDA', 'N2': 'GN2', 'O2': 'GO2', 'N2LP': 'PN2'}.get(m[1], m[1])
             srcs.append(dict(y=l.y - 23 * k, gas=g, size=''))
@@ -151,13 +158,13 @@ def parse_layout(lines, W, H, panels, coils, warn, regs=()):
                        and l.words[-1][2] > e['x'] for l in lines)
     # 來源的點位編號 = 氣體那行正下方
     for s in srcs:
-        below = [l for l in lines if 0 < l.y - s['y'] < 32 * k and l.words[-1][2] < 0.32 * W]
+        below = [l for l in lines if 0 < l.y - s['y'] < 32 * k and l.words[-1][2] < (0.32 if sg else 0.42) * W]
         s['id'] = below[0].text if below else ''
 
     slack = 14 * k
     if not sg:
         for x0, y0, x1, y1 in panels:
-            if 38 * k < x1 - x0 < 110 * k and 15 * k < y1 - y0 < 50 * k and 0.33 * W < x0 < 0.6 * W:
+            if 38 * k < x1 - x0 < 110 * k and 15 * k < y1 - y0 < 50 * k and 0.28 * W < x0 < 0.6 * W:
                 e = _nearest_above(eps, (y0 + y1) / 2, 0)
                 if e:
                     e['panel'] = (x0, x1)
@@ -181,7 +188,7 @@ def parse_layout(lines, W, H, panels, coils, warn, regs=()):
                 e['cap'] = True
         for q in posts:
             e = _nearest_above(eps, q['y'], slack)
-            if e and q['x'] > 0.4 * W:
+            if e and q['x'] > 0.36 * W:
                 e['post'] = q['size']
                 e['hose'] = e['hose'] or q['hose']
     for r in reds:
@@ -232,6 +239,8 @@ def parse_layout(lines, W, H, panels, coils, warn, regs=()):
             rows[-1]['branches'] = [eps.index(e) for e in mine if (e['panel'] or e['reg']) and not e['cap']] if g == 'NG' else []
             continue
         add('盤前', first, size=p['size'], **base)
+        # 盤前開 Tee：一條管接 n 個盤面（或沒外框的調壓閥）= 開 n-1 個。后里每個 Tee 再算一次，銅鑼不算
+        rows[-1]['tees'] = max(0, sum(bool(e['panel'] or e['reg']) for e in mine) - 1)
         gun = len(mine) == 1 and first['gun']           # gun 整條算一次，不分盤前盤後
         if gun:
             rows[-1].update(gun=True, branches=[eps.index(first)] if (first['panel'] or first['reg']) and not first['cap'] else [])

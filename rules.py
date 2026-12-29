@@ -175,7 +175,9 @@ def price(row, book, opt):
                     base = book.post
                 else:
                     return [], '還沒選廠別（銅鑼／后里），盤後沒有算進去'
-            out = [('BG', f'{pt}-{need(base.get(size), size)}', qty)]
+            # 后里盤前每開一個 Tee 再算一次基本項次（用主管尺寸），超長只算主管一次
+            tees = row.get('tees', 0) if kind == '盤前' and opt.site == '后里' else 0
+            out = [('BG', f'{pt}-{need(base.get(size), size)}', qty * (1 + tees))]
             n = _extra(L, limit)
             if n:
                 out.append(('BG', need(book.over.get(size, {}).get(fam), f'{gas} {size} 超長'), n * qty))
