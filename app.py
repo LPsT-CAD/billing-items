@@ -6,6 +6,7 @@ import shutil
 import sys
 import threading
 import tkinter as tk
+import tkinter.font as tkfont
 import traceback
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -35,6 +36,7 @@ BUNDLE = Path(getattr(sys, '_MEIPASS', HERE))
 FONT = ('Microsoft JhengHei UI', 11)
 NEED = ('盤前', '盤後', 'NG', 'BA', 'SG')
 BLUE, GREEN, ORANGE, RED, GREY, BG = '#1F6FEB', '#1A7F37', '#E8710A', '#D32F2F', '#6B7280', '#F5F7FA'
+CODE_BG = '#DCE9FF'       # 程式算的項次加淺藍底，和手寫的藍字分開
 
 
 MINE = Path(os.environ.get('APPDATA', Path.home())) / 'billing-items' / '對照表.xlsx'
@@ -87,6 +89,15 @@ def page_count(path):
             return len(d)
     except Exception:
         return 0
+
+
+def fade(im):
+    """印刷的黑線黑字調淡，手寫的彩色筆跡保持原色，數字格才明顯。整張黑白的只調淡一點，不然黑筆會看不清楚。"""
+    sat = cv2.GaussianBlur(cv2.cvtColor(im, cv2.COLOR_BGR2HSV)[..., 1], (3, 3), 0).astype(np.float32)
+    ink = np.clip((sat - 45) / 45, 0, 1)
+    light = 0.55 if (ink > 0.5).mean() > 0.0004 else 0.35
+    w = (light * (1 - ink))[..., None]
+    return (im * (1 - w) + 255 * w).astype(np.uint8)
 
 
 def is_scan(path):
@@ -509,7 +520,7 @@ class App(UpdateMixin, _Tk):
         self.button(foot, '再加掃描檔', self.pick).pack(side='left', padx=(int(24 * z), 8), pady=int(8 * z))
         self.b_add = self.button(foot, '＋ 手動新增', self.start_add)
         self.b_add.pack(side='left', padx=(0, int(20 * z)))
-        self.label(foot, '數字和手寫不一樣就直接改　｜　', 12, bg='white').pack(side='left')
+        self.label(foot, '不一樣就直接改，擋到可以拖開　｜　', 12, bg='white').pack(side='left')
         self.label(foot, '橘色＝可能讀錯', 12, ORANGE, True, bg='white').pack(side='left')
         self.label(foot, '　｜　', 12, bg='white').pack(side='left')
         self.label(foot, '紅色＝沒讀到，要填', 12, RED, True, bg='white').pack(side='left')
@@ -527,7 +538,8 @@ class App(UpdateMixin, _Tk):
         self.bind_all('<MouseWheel>', self.wheel)
         self.adding = False
         cv.bind('<ButtonPress-1>', self.canvas_click)
-        cv.bind('<B1-Motion>', lambda e: cv.scan_dragto(e.x, e.y, 1))
+        cv.bind('<B1-Motion>', self.canvas_move)
+        cv.bind('<ButtonRelease-1>', self.drop)
         self.update_idletasks()
         self.show_page(self.at)
 
@@ -549,9 +561,56 @@ class App(UpdateMixin, _Tk):
         self.cv.config(cursor='crosshair' if self.adding else '')
         self.b_add.config(text='請在圖上點沒讀到的位置（再按一次取消）' if self.adding else '＋ 手動新增')
 
+    # ── 拖動：數字格（項次跟著走）、項次、軟管標籤；拖空白處是移動整張圖 ──
+    def grab(self, e, what):
+        self.held = dict(what=what, x=e.x_root, y=e.y_root, on=False)
+        if what[0] == 'box':
+            self.held['at'] = self.cv.coords(self.boxes[what[1]][5])
+        elif what[0] == 'code':
+            b = self.cv.bbox(self.boxes[what[1]][3])
+            self.held['at'] = (b[0], (b[1] + b[3]) / 2)
+        else:
+            self.held['at'] = self.cv.coords(what[1]['mark'])
+
+    def drag(self, e):
+        h = self.held
+        if not h:
+            return
+        dx, dy = e.x_root - h['x'], e.y_root - h['y']
+        if not h['on'] and abs(dx) + abs(dy) < 6:    # 只是點一下，不算拖
+            return 'break'
+        h['on'] = True
+        W, H = [float(q) for q in self.cv.cget('scrollregion').split()[2:]]
+        x, y, k = min(max(0, h['at'][0] + dx), W - 30), min(max(0, h['at'][1] + dy), H - 20), self.zoom
+        kind, i = h['what']
+        if kind == 'tag':
+            i['tag'] = (x / k, y / k)
+            self.cv.coords(i['mark'], x, y)
+            self.cv.coords(i['under'], *self.cv.bbox(i['mark']))
+        else:
+            r, win, n = self.boxes[i][0], self.boxes[i][5], self.boxes[i][8]
+            if kind == 'box':
+                r['parts'][n].update(pos=(x / k, y / k), beside=self.boxes[i][7])
+                self.cv.coords(win, x, y)
+            else:
+                a = self.cv.coords(win)
+                r['parts'][n]['code'] = ((x - a[0]) / k, (y - a[1]) / k)
+        self.show_codes()
+        return 'break'
+
+    def drop(self, e):
+        moved = self.held and self.held['on']
+        self.held = None
+        return 'break' if moved else None
+
+    def canvas_move(self, e):
+        return self.drag(e) if self.held else self.cv.scan_dragto(e.x, e.y, 1)
+
     def canvas_click(self, e):
         if not self.adding:
-            return self.cv.scan_mark(e.x, e.y)
+            x, y = self.cv.canvasx(e.x), self.cv.canvasy(e.y)
+            what = next((self.movable[q] for q in reversed(self.cv.find_overlapping(x - 1, y - 1, x + 1, y + 1)) if q in self.movable), None)
+            return self.grab(e, what) if what else self.cv.scan_mark(e.x, e.y)
         x, y, p = self.cv.canvasx(e.x) / self.zoom, self.cv.canvasy(e.y) / self.zoom, self.pages[self.at]
         self.start_add()
 
@@ -626,15 +685,32 @@ class App(UpdateMixin, _Tk):
         k, cv = self.zoom, self.cv
         view = (cv.xview()[0], cv.yview()[0])
         small = cv2.resize(im, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
-        self.photo = tk.PhotoImage(data=cv2.imencode('.ppm', small)[1].tobytes())
+        self.photo = tk.PhotoImage(data=cv2.imencode('.ppm', fade(small))[1].tobytes())
         for w in getattr(self, 'boxes', []) + getattr(self, 'regs', []) + getattr(self, 'dels', []):
             w[1].destroy()
         cv.delete('all')
         cv.create_image(0, 0, image=self.photo, anchor='nw')
         cv.configure(scrollregion=(0, 0, small.shape[1], small.shape[0]))
-        self.boxes = []
+        self.boxes, self.links, self.movable, self.held = [], {}, {}, None
         busy = [[c * k for c in b] for r in p['rows'] if r['kind'] in NEED for b in r.get('boxes', [])]
         size = max(10, min(18, round(19 * k / z * 1.25)))
+        # 圖上哪裡有字（印的、手寫的都算），擺數字格時盡量不要蓋到
+        ink = cv2.integral((cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) < 170).astype(np.uint8))
+        IH, IW = small.shape[:2]
+        bold = tkfont.Font(family=FONT[0], size=size, weight='bold')
+
+        def covered(x0, y0, x1, y1):
+            if x0 < 0 or y0 < 0 or x1 > IW or y1 > IH:
+                return 9
+            a = [int(q) for q in (x0, y0, x1, y1)]
+            return float(ink[a[3], a[2]] - ink[a[1], a[2]] - ink[a[3], a[0]] + ink[a[1], a[0]]) / max(1, (a[2] - a[0]) * (a[3] - a[1])) * 12
+
+        def hits(x0, y0, x1, y1):
+            return sum(x0 < q[2] and x1 > q[0] and y0 < q[3] and y1 > q[1] for q in busy)
+        for r in p['rows']:
+            if r.get('tag'):
+                w = bold.measure(codes_text(rules.price(r, self.book, self.opt)[0])) / 2 + 4
+                busy.append((r['tag'][0] * k - w, r['tag'][1] * k - size * z, r['tag'][0] * k + w, r['tag'][1] * k + size * z))
         cells = [(r, n) for r in p['rows'] if r['kind'] in NEED for n in range(len(r.get('boxes', [])))]
         for r, n in sorted(cells, key=lambda c: (c[0]['boxes'][c[1]][1] // 40, c[0]['boxes'][c[1]][0])):
             v = self.vals[id(r)][n]
@@ -645,19 +721,39 @@ class App(UpdateMixin, _Tk):
             mark = cv.create_rectangle(*b, outline=color, width=2, state='normal' if read else 'hidden')
             e = tk.Entry(cv, textvariable=v, font=(FONT[0], size, 'bold'), width=max(6, len(v.get()) + 1), justify='center', bd=0,
                          highlightthickness=2, highlightbackground=color, highlightcolor=BLUE, bg='#FFFDE7')
-            # 放在手寫上方；會蓋到別的手寫或數字格就改放左邊、下方
-            ew, eh = e.winfo_reqwidth(), e.winfo_reqheight()
-            spots = [(b[0], b[1] - 2 - eh) if read else (b[0], b[3] - eh), (b[0] - ew - 4, b[1]), (b[0], b[3] + 2)]
-            hit = lambda x, y: sum(x < q[2] and x + ew > q[0] and y < q[3] and y + eh > q[1] for q in busy)
-            pos = min(spots, key=lambda q: (hit(*q), spots.index(q)))
+            # 自動挑蓋到最少東西的位置；自己拖過的就照拖的
+            part, ew, eh = r['parts'][n], e.winfo_reqwidth(), e.winfo_reqheight()
+            code = codes_text(rules.price(dict(r, length=self.text(r)), self.book, self.opt)[0]) if n == 0 else ''
+            tw = bold.measure(code) + 8 if code else 0
+            if part.get('pos'):
+                pos, beside = (part['pos'][0] * k, part['pos'][1] * k), part.get('beside', False)
+            else:
+                up = b[1] - 2 - eh if read else b[3] - eh
+                spots = [(b[0], up), (b[0] - ew - 4, b[1]), (b[2] + 4, b[1]), (b[0], b[3] + 2), (b[0] - ew * 0.7, up), (b[0] + ew * 0.7, up), (b[0], up - eh)]
+
+                def cost(c):
+                    (x, y), left = spots[c[0]], c[1]
+                    me = (x, y, x + ew, y + eh)
+                    t = (x - 5 - tw, y, x - 5, y + eh) if left else (x + ew + 5, y, x + ew + 5 + tw, y + eh)
+                    return 4 * hits(*me) + covered(*me) + (3 * hits(*t) + covered(*t) if tw else 0) + 0.25 * c[0] + 0.1 * left
+                # 在手寫左邊時項次往左放、右邊時往右放，才不會蓋到手寫
+                best = min(((q, left) for q in range(len(spots)) for left in (False, True) if not (q == 1 and not left) and not (q == 2 and left)), key=cost)
+                pos, beside = spots[best[0]], best[1]
             busy.append((*pos, pos[0] + ew, pos[1] + eh))
+            if tw:
+                busy.append((pos[0] - 5 - tw, pos[1], pos[0] - 5, pos[1] + eh) if beside else (pos[0] + ew + 5, pos[1], pos[0] + ew + 5 + tw, pos[1] + eh))
+            link = cv.create_line(0, 0, 0, 0, fill='#8A94A6', width=1, dash=(3, 3), state='hidden')
             win = cv.create_window(*pos, window=e, anchor='nw')
-            beside = pos == spots[1]                    # 在左邊時，項次也往左放，才不會蓋到手寫
             tag = cv.create_text(0, 0, text='', anchor='w', font=(FONT[0], size, 'bold'), fill=BLUE)
-            back = cv.create_rectangle(0, 0, 0, 0, fill='white', outline='')
+            back = cv.create_rectangle(0, 0, 0, 0, fill=CODE_BG, outline='')
             cv.tag_raise(tag, back)
             i = len(self.boxes)
             self.boxes.append((r, e, v, tag, back, win, mark, beside, n))
+            self.links[win] = link
+            self.movable[tag] = self.movable[back] = ('code', i)
+            e.bind('<ButtonPress-1>', lambda ev, i=i: self.grab(ev, ('box', i)))
+            e.bind('<B1-Motion>', self.drag)
+            e.bind('<ButtonRelease-1>', self.drop)
             e.bind('<Return>', lambda ev, i=i: self.next_box(i))
             e.bind('<FocusIn>', lambda ev, e=e, r=r, n=n: (e.selection_range(0, 'end'), self.see(r, n)))
             e.bind('<KeyRelease>', lambda ev, i=i: self.typed(i))
@@ -665,8 +761,10 @@ class App(UpdateMixin, _Tk):
             if r.get('tag'):
                 t = cv.create_text(r['tag'][0] * k, r['tag'][1] * k, text=codes_text(rules.price(r, self.book, self.opt)[0]) or '?',
                                    font=(FONT[0], size, 'bold'), fill=BLUE)
-                cv.tag_raise(t, cv.create_rectangle(*cv.bbox(t), fill='white', outline=''))
-                r['mark'] = t
+                w = cv.create_rectangle(*cv.bbox(t), fill=CODE_BG, outline='')
+                cv.tag_raise(t, w)
+                r['mark'], r['under'] = t, w
+                self.movable[t] = self.movable[w] = ('tag', r)
         self.regs = []
         self.dels = []
         for r in p['rows']:                  # 手動新增的可以刪
@@ -726,8 +824,17 @@ class App(UpdateMixin, _Tk):
             x1, beside = (last, False) if last - x1 < 400 * self.z else (x1, beside)
         elif many:
             show = ''
-        self.cv.coords(tag, x0 - 5 if beside else x1 + 5, (y0 + y1) / 2)
-        self.cv.itemconfigure(tag, anchor='e' if beside else 'w', text=show)
+        off = r['parts'][n].get('code')              # 自己拖過的位置（相對於數字格）
+        if off:
+            self.cv.coords(tag, x0 + off[0] * self.zoom, y0 + off[1] * self.zoom)
+        else:
+            self.cv.coords(tag, x0 - 5 if beside else x1 + 5, (y0 + y1) / 2)
+        self.cv.itemconfigure(tag, anchor='w' if off else 'e' if beside else 'w', text=show)
+        m = [c * self.zoom for c in r['boxes'][n]]   # 拖遠了就拉一條虛線連回手寫的位置
+        ax, ay, bx, by = min(max((m[0] + m[2]) / 2, x0), x1), min(max((m[1] + m[3]) / 2, y0), y1), (m[0] + m[2]) / 2, (m[1] + m[3]) / 2
+        far = bool(r['parts'][n].get('pos')) and (abs(ax - bx) + abs(ay - by) > (y1 - y0) * 1.5)
+        self.cv.coords(self.links[win], ax, ay, bx, by)
+        self.cv.itemconfigure(self.links[win], state='normal' if far else 'hidden')
         b = self.cv.bbox(tag)
         self.cv.coords(back, *(b if b else (0, 0, 0, 0)))
 
