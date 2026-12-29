@@ -123,6 +123,8 @@ def parse_layout(lines, W, H, panels, coils, warn, regs=()):
                 srcs.append(dict(y=l.y, gas=m[1], size=m[2]))
             elif local_y and l.y > local_y and re.match(rf'^{SIZE}\s+\S', s):
                 srcs.append(dict(y=l.y, gas='INC', size=s.split()[0]))
+            elif re.fullmatch(r'(NG|BA|CDA|GN2|GO2|[AP](?:N2|O2|He|Ar)|XCDA)\W?', s, re.I):
+                srcs.append(dict(y=l.y, gas=re.sub(r'\W', '', s), size=''))      # 沒寫管徑的氣源點
         elif re.fullmatch(SIZE, s) and not sg and l.x_at(0) < ep_l:
             bare.append(dict(x=l.words[0][0], y=l.y, size=s))
     if not eps or not pipes:
@@ -132,6 +134,14 @@ def parse_layout(lines, W, H, panels, coils, warn, regs=()):
     col = sorted(e['x'] for e in eps)[len(eps) // 2]
     eps = sorted((e for e in eps if abs(e['x'] - col) < 25 * k), key=lambda e: e['y'])
     pipes.sort(key=lambda p: p['y'])
+    # 氣體那行認不出來時，從正下方的點位編號判斷（A3-2-GO2-L10-…），不然會默默歸到上一個氣體
+    for l in lines:
+        m = re.match(r'^\S*?-([A-Z][A-Za-z0-9]*)-?L\d+-\S', l.text)
+        if m and not sg and l.words[-1][2] < 0.23 * W and not (local_y and l.y > local_y) \
+                and not any(0 < l.y - s['y'] < 32 * k for s in srcs):
+            g = {'DA': 'CDA', 'N2': 'GN2', 'O2': 'GO2', 'N2LP': 'PN2'}.get(m[1], m[1])
+            srcs.append(dict(y=l.y - 23 * k, gas=g, size=''))
+            warn(f'{l.text} 上面的氣體看不清楚，先照點位當作 {g}，請確認氣體和管徑')
     srcs.sort(key=lambda s: s['y'])
     for e in eps:
         e.update(reg=None, reg_dv=False, panel=None, hose=False, cap=False, reds=[], post=None)
@@ -163,7 +173,8 @@ def parse_layout(lines, W, H, panels, coils, warn, regs=()):
             if e and y - e['y'] < 40 * k:
                 loops[id(e)] = loops.get(id(e), 0) + 1
         for e in eps:
-            e['hose'] = coils(e) if callable(coils) else loops.get(id(e), 0) >= 12
+            i = eps.index(e)
+            e['hose'] = coils(e, eps[i + 1]['y'] if i + 1 < len(eps) else 1e9) if callable(coils) else loops.get(id(e), 0) >= 12
         for c in caps:
             e = _nearest_above(eps, c, slack)
             if e:
@@ -276,8 +287,8 @@ def parse_layout(lines, W, H, panels, coils, warn, regs=()):
     marks = re.findall(r'門型架(?:\s*[xX*×]\s*(\d+))?', text)
     rows.append(dict(kind='門型架', gas='', src='', size='', qty=max([int(m or 1) for m in marks], default=0), length='',
                      ep='', epi=None, doubt=bool(marks)))
-    # 銅鑼圖號有 F16N；后里的點位是 R1- / A1- 開頭
-    site = '銅鑼' if 'F16N' in text or re.search(r'\bMB-P\d', text) else '后里' if re.search(r'\b[RA]1-[A-Z0-9]+-L\d', text) else ''
+    # 銅鑼圖號有 F16N；后里的點位是 R1- / A1- / A3-2- 這類開頭
+    site = '銅鑼' if 'F16N' in text or re.search(r'\bMB-P\d', text) else '后里' if re.search(r'\b[RA]\d-(?:\d-)?[A-Z0-9]+-L\d', text) else ''
     return dict(title=machine_id(lines), sg=sg, rows=rows, site=site,
                 eps=[dict(name=e['name'], y=e['y'], x=e['x'], size=e['size'], panel=bool(e['panel'] or e['reg'])) for e in eps],
                 div_x=[sum(e['panel'] or e['reg']) / 2 for e in eps if e['panel'] or e['reg']], size=(W, H))

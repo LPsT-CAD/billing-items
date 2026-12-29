@@ -57,6 +57,10 @@ def remember_book(src):
     shutil.copyfile(src, to)
 
 
+def kind_text(r):
+    return ('手動 ' if r.get('manual') else '') + ('' if r['kind'] == '自訂' else r.get('valve', r['kind']))
+
+
 def code_label(b, c):
     """NG、BA、SG 的項次會和 BG 同號，前面要標出來。"""
     return c if b == 'BG' else f'{b} {c}'
@@ -116,7 +120,7 @@ def export(path, pages, book, opt):
             if r['kind'] in ('門型架', '調壓閥') and not r['qty']:
                 continue
             items, note = rules.price(r, book, opt)
-            wd.append([page_label(p), r['src'], r['gas'], r['ep'], r.get('valve', r['kind']), r['size'], length_text(str(r['length'])) if r['kind'] in NEED else '',
+            wd.append([page_label(p), r['src'], r['gas'], r['ep'], kind_text(r), r['size'], length_text(str(r['length'])) if r['kind'] in NEED else '',
                        r['qty'], codes_text(items), note])
     for s, w in ((ws, [12, 10] + [24] * len(pages)), (wd, [24, 26, 10, 24, 8, 8, 22, 6, 20, 34])):
         for i, x in enumerate(w, 1):
@@ -174,6 +178,108 @@ class Pill(tk.Label):
             super().config(**kw)
         if text is not None or state is not None:
             self.draw()
+
+
+GASES = ('CDA', 'GN2', 'GO2', 'PN2', 'AN2', 'PO2', 'AO2', 'PHe', 'AHe', 'PAr', 'AAr', 'XCDA', 'PCDA', '內連EP')
+SIZES = ('1/4"', '3/8"', '1/2"', '3/4"', '1"', '15A', '20A', '25A', '32A', '40A', '50A', '65A')
+SG_PIPES = {'一般 EP': 'EP', 'Coil tube': 'COIL', '一般雙套管': '雙套管', 'CT 雙套管': 'CT雙套管'}
+KINDS = ('盤前', '盤後', '軟管', '盤面', 'D.V', 'B.V', 'C.V', '調壓閥', '15A 主管', 'NG', 'BA', 'SG', '直接打項次')
+
+
+class AddDialog(tk.Toplevel):
+    """手動新增一筆：選項目、氣體、管徑、米數，下面即時顯示會算成什麼項次。"""
+
+    def __init__(self, app, page, done):
+        super().__init__(app, bg='white', padx=int(24 * app.z), pady=int(18 * app.z))
+        self.app, self.done = app, done
+        self.title('手動新增')
+        self.transient(app)
+        self.resizable(False, False)
+        old = getattr(app, 'last_add', {})
+        near = next((r['gas'] for r in page['rows'] if r['gas'] in GASES), 'GN2')
+        self.kind = 'SG' if page['sg'] else old.get('kind', '盤前')
+        self.v = {'gas': tk.StringVar(value=old.get('gas') or near), 'size': tk.StringVar(value=old.get('size') or '1/2"'),
+                  'pipe': tk.StringVar(value='一般 EP'), 'length': tk.StringVar(), 'qty': tk.StringVar(value='1'), 'code': tk.StringVar()}
+        app.label(self, '沒讀到的是什麼？', 13, bold=True).pack(anchor='w')
+        self.kinds = tk.Frame(self, bg='white')
+        self.kinds.pack(anchor='w', pady=(6, 12))
+        self.form = tk.Frame(self, bg='white')
+        self.form.pack(anchor='w', fill='x')
+        self.show = app.label(self, '', 15, BLUE, True)
+        self.show.pack(anchor='w', pady=(14, 10))
+        foot = tk.Frame(self, bg='white')
+        foot.pack(fill='x')
+        app.button(foot, '加進去', self.ok, True).pack(side='right')
+        app.button(foot, '取消', self.destroy).pack(side='right', padx=8)
+        for v in self.v.values():
+            v.trace_add('write', lambda *a: self.preview())
+        self.bind('<Return>', lambda e: self.ok())
+        self.bind('<Escape>', lambda e: self.destroy())
+        self.pick(self.kind)
+        self.update_idletasks()
+        self.geometry(f'+{app.winfo_rootx() + (app.winfo_width() - self.winfo_reqwidth()) // 2}+{app.winfo_rooty() + int(120 * app.z)}')
+        self.grab_set()
+
+    def pick(self, kind):
+        self.kind = kind
+        for w in (*self.kinds.winfo_children(), *self.form.winfo_children()):
+            w.destroy()
+        for part in (KINDS[:7], KINDS[7:]):
+            line = tk.Frame(self.kinds, bg='white')
+            line.pack(anchor='w', pady=3)
+            for k in part:
+                Pill(line, k, lambda k=k: self.pick(k), 'on' if k == kind else 'off', 11, self.app.z, 11, 5).pack(side='left', padx=(0, 6))
+        fields = [('code', '項次', None)] if kind == '直接打項次' else \
+            [('pipe', '管種', tuple(SG_PIPES))] * (kind == 'SG') + [('gas', '氣體', GASES)] * (kind in ('盤前', '盤後', '盤面', '15A 主管')) + \
+            [('size', '管徑', SIZES)] * (kind != 'NG') + [('length', '米數', None)] * (kind in NEED)
+        for i, (key, name, choices) in enumerate(fields + [('qty', '數量', None)]):
+            self.app.label(self.form, name, 12).grid(row=i, column=0, sticky='w', pady=5, padx=(0, 14))
+            if choices:
+                e = ttk.Combobox(self.form, textvariable=self.v[key], values=choices, state='readonly', width=14, font=(FONT[0], 13))
+            else:
+                e = tk.Entry(self.form, textvariable=self.v[key], width=16, font=(FONT[0], 13), relief='solid', bd=1)
+            e.grid(row=i, column=1, sticky='w')
+            if key in ('length', 'code'):
+                e.focus_set()
+        hint = '例如 3-13、50；NG、BA、SG 的前面要寫，例如 NG 1-4' if kind == '直接打項次' else '可填 14 或 14085；兩段相加填 51+3' if kind in NEED else ''
+        self.app.label(self.form, hint, 10, GREY).grid(row=9, column=0, columnspan=2, sticky='w')
+        self.preview()
+
+    def row(self):
+        g = {k: v.get().strip() for k, v in self.v.items()}
+        k = self.kind
+        r = dict(kind={'15A 主管': '主管', '直接打項次': '自訂'}.get(k, k), gas=g['gas'], size=g['size'], src='', ep='手動新增', epi=None, manual=True,
+                 length=g['length'] if k in NEED else '', qty=int(g['qty']) if g['qty'].isdigit() else 0)
+        if k in ('D.V', 'B.V', 'C.V'):
+            r.update(kind='閥件', valve=k.replace('.', ''), gas='')
+        elif k in ('NG', 'BA', 'SG'):
+            r.update(gas=k)
+            if k == 'NG':
+                r['size'] = ''
+            if k == 'SG':
+                r['pipe'] = SG_PIPES[g['pipe']]
+        elif k == '直接打項次':
+            r.update(code=g['code'], gas='', size='')
+        elif k in ('軟管', '調壓閥'):
+            r['gas'] = ''
+        return r
+
+    def preview(self):
+        try:
+            items, note = rules.price(self.row(), self.app.book, self.app.opt)
+        except ValueError as e:
+            items, note = [], str(e)
+        wait = note == '未填米數' or (self.kind == '直接打項次' and not self.v['code'].get().strip())
+        self.good = bool(items)
+        self.show.config(text='會算成　' + codes_text(items) if items else '請填米數' if wait and self.kind in NEED else '請填項次' if wait else note or '數量要是 1 以上',
+                         fg=BLUE if items else GREY if wait else RED)
+
+    def ok(self):
+        if self.good:
+            self.app.last_add = dict(kind=self.kind, gas=self.v['gas'].get(), size=self.v['size'].get())
+            r = self.row()
+            self.destroy()
+            self.done(r)
 
 
 class App(UpdateMixin, _Tk):
@@ -400,7 +506,9 @@ class App(UpdateMixin, _Tk):
         self.b_next.pack(side='right', padx=int(24 * z), pady=int(8 * z))
         self.b_prev = self.button(foot, '← 上一頁', lambda: self.show_page(self.at - 1))
         self.b_prev.pack(side='right')
-        self.button(foot, '再加掃描檔', self.pick).pack(side='left', padx=int(24 * z), pady=int(8 * z))
+        self.button(foot, '再加掃描檔', self.pick).pack(side='left', padx=(int(24 * z), 8), pady=int(8 * z))
+        self.b_add = self.button(foot, '＋ 手動新增', self.start_add)
+        self.b_add.pack(side='left', padx=(0, int(20 * z)))
         self.label(foot, '數字和手寫不一樣就直接改　｜　', 12, bg='white').pack(side='left')
         self.label(foot, '橘色＝可能讀錯', 12, ORANGE, True, bg='white').pack(side='left')
         self.label(foot, '　｜　', 12, bg='white').pack(side='left')
@@ -417,7 +525,8 @@ class App(UpdateMixin, _Tk):
         sx.pack(side='bottom', fill='x')
         cv.pack(fill='both', expand=True)
         self.bind_all('<MouseWheel>', self.wheel)
-        cv.bind('<ButtonPress-1>', lambda e: cv.scan_mark(e.x, e.y))
+        self.adding = False
+        cv.bind('<ButtonPress-1>', self.canvas_click)
         cv.bind('<B1-Motion>', lambda e: cv.scan_dragto(e.x, e.y, 1))
         self.update_idletasks()
         self.show_page(self.at)
@@ -433,6 +542,35 @@ class App(UpdateMixin, _Tk):
                 self.vals[id(r)] = [tk.StringVar(value=t) for t in texts] or [tk.StringVar(value=r['length'])]
             elif r['kind'] == '門型架':
                 self.nums[id(r)] = tk.StringVar(value=r['qty'])
+
+    def start_add(self):
+        """按一下按鈕 → 在圖上點位置 → 填內容。再按一次取消。"""
+        self.adding = not self.adding
+        self.cv.config(cursor='crosshair' if self.adding else '')
+        self.b_add.config(text='請在圖上點沒讀到的位置（再按一次取消）' if self.adding else '＋ 手動新增')
+
+    def canvas_click(self, e):
+        if not self.adding:
+            return self.cv.scan_mark(e.x, e.y)
+        x, y, p = self.cv.canvasx(e.x) / self.zoom, self.cv.canvasy(e.y) / self.zoom, self.pages[self.at]
+        self.start_add()
+
+        def done(r):
+            if r['kind'] in NEED:
+                box = (int(x - 45), int(y - 22), int(x + 45), int(y + 22))
+                r['boxes'], r['parts'] = [box], [dict(box=box, text=r['length'])]
+                self.vals[id(r)] = [tk.StringVar(value=r['length'])]
+            else:
+                r['tag'] = (x, y)
+            p['rows'].append(r)
+            self.show_page(self.at, keep=True)
+        AddDialog(self, p, done)
+
+    def remove_manual(self, r):
+        p = self.pages[self.at]
+        p['rows'] = [q for q in p['rows'] if q is not r]
+        self.vals.pop(id(r), None)
+        self.show_page(self.at, keep=True)
 
     def wheel(self, e):
         if self.step != 2:
@@ -476,9 +614,9 @@ class App(UpdateMixin, _Tk):
         if g and not p['sg']:
             hot, v = g.get('doubt'), self.nums[id(g)]
             self.label(self.side, '這頁有幾座門型架', 12).pack(side='left', padx=(0, 8))
-            Pill(self.side, '－', lambda: self.step_gantry(v, -1), 'plain', 12, z, 9, 5).pack(side='left')
+            Pill(self.side, '－', lambda v=v: self.step_gantry(v, -1), 'plain', 12, z, 9, 5).pack(side='left')
             tk.Label(self.side, textvariable=v, font=(FONT[0], 15, 'bold'), width=3, bg=BG, fg=ORANGE if hot else '#1F2937').pack(side='left')
-            Pill(self.side, '＋', lambda: self.step_gantry(v, 1), 'plain', 12, z, 9, 5).pack(side='left')
+            Pill(self.side, '＋', lambda v=v: self.step_gantry(v, 1), 'plain', 12, z, 9, 5).pack(side='left')
             if hot:
                 self.label(self.side, '圖上有寫，請核對', 11, ORANGE, True).pack(side='left', padx=8)
 
@@ -489,7 +627,7 @@ class App(UpdateMixin, _Tk):
         view = (cv.xview()[0], cv.yview()[0])
         small = cv2.resize(im, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
         self.photo = tk.PhotoImage(data=cv2.imencode('.ppm', small)[1].tobytes())
-        for w in getattr(self, 'boxes', []) + getattr(self, 'regs', []):
+        for w in getattr(self, 'boxes', []) + getattr(self, 'regs', []) + getattr(self, 'dels', []):
             w[1].destroy()
         cv.delete('all')
         cv.create_image(0, 0, image=self.photo, anchor='nw')
@@ -502,12 +640,14 @@ class App(UpdateMixin, _Tk):
             v = self.vals[id(r)][n]
             color = RED if not v.get().strip() else ORANGE if r.get('doubt') else GREEN
             b = [c * k for c in r['boxes'][n]]
-            mark = cv.create_rectangle(*b, outline=color, width=2)
+            read = not r.get('manual') and bool(r['parts'][n].get('text') or r['parts'][n].get('seen'))     # 圖上有手寫才框起來
+            r['parts'][n]['seen'] = read
+            mark = cv.create_rectangle(*b, outline=color, width=2, state='normal' if read else 'hidden')
             e = tk.Entry(cv, textvariable=v, font=(FONT[0], size, 'bold'), width=max(6, len(v.get()) + 1), justify='center', bd=0,
                          highlightthickness=2, highlightbackground=color, highlightcolor=BLUE, bg='#FFFDE7')
             # 放在手寫上方；會蓋到別的手寫或數字格就改放左邊、下方
             ew, eh = e.winfo_reqwidth(), e.winfo_reqheight()
-            spots = [(b[0], b[1] - 2 - eh), (b[0] - ew - 4, b[1]), (b[0], b[3] + 2)]
+            spots = [(b[0], b[1] - 2 - eh) if read else (b[0], b[3] - eh), (b[0] - ew - 4, b[1]), (b[0], b[3] + 2)]
             hit = lambda x, y: sum(x < q[2] and x + ew > q[0] and y < q[3] and y + eh > q[1] for q in busy)
             pos = min(spots, key=lambda q: (hit(*q), spots.index(q)))
             busy.append((*pos, pos[0] + ew, pos[1] + eh))
@@ -526,7 +666,16 @@ class App(UpdateMixin, _Tk):
                 t = cv.create_text(r['tag'][0] * k, r['tag'][1] * k, text=codes_text(rules.price(r, self.book, self.opt)[0]) or '?',
                                    font=(FONT[0], size, 'bold'), fill=BLUE)
                 cv.tag_raise(t, cv.create_rectangle(*cv.bbox(t), fill='white', outline=''))
+                r['mark'] = t
         self.regs = []
+        self.dels = []
+        for r in p['rows']:                  # 手動新增的可以刪
+            if r.get('manual'):
+                c = Pill(cv, '✕', lambda r=r: self.remove_manual(r), 'off', size * 0.8, z, 6, 2)
+                c.font = ImageFont.truetype('seguisym.ttf', c.font.size)
+                c.config(bg='white')
+                c.draw()
+                self.dels.append((r, c, cv.create_window(0, 0, window=c, anchor='w')))
         for r in p['rows']:
             if r['kind'] == '調壓閥' and r.get('boxes'):
                 c = Pill(cv, '', lambda: None, 'off', size * 0.85, z, 9, 3)
@@ -552,6 +701,10 @@ class App(UpdateMixin, _Tk):
     def show_codes(self):
         for i in range(len(self.boxes)):
             self.show_code(i)
+        for r, c, win in getattr(self, 'dels', []):
+            w = next((w for w in self.boxes if w[0] is r), None)
+            a = [q for q in ((self.cv.bbox(w[5]), self.cv.bbox(w[3])) if w else (self.cv.bbox(r['mark']),)) if q]
+            self.cv.coords(win, max(q[2] for q in a) + 6, (a[0][1] + a[0][3]) / 2)
         for r, c, win in self.regs:                # 接在同一條管線的項次右邊
             w = next((w for w in self.boxes if w[0]['epi'] == r['epi']), None)
             if w:
@@ -726,7 +879,7 @@ class App(UpdateMixin, _Tk):
             for r in p['rows']:
                 n = sum(q for b, c, q in rules.price(r, self.book, self.opt)[0] if (b, c) == key)
                 if n:
-                    i = self.det.insert('', 'end', values=(page_label(p), r['gas'], r.get('valve', r['kind']), r['size'],
+                    i = self.det.insert('', 'end', values=(page_label(p), r['gas'], kind_text(r), r['size'],
                                                            length_text(str(r['length'])), n))
                     self.drow[i] = r
 

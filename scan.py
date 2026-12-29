@@ -58,6 +58,30 @@ def printed(im):
     return [(t, b[:, 0].min(), b[:, 1].min(), b[:, 0].max(), b[:, 1].max()) for t, b in zip(res.txts, res.boxes)]
 
 
+def upright(im):
+    """掃描時放橫、放反的自動轉正。回傳 (轉正的圖, 印刷字)。"""
+    good = lambda ws: sum(bool(re.search(r'SUS\s?\d{3}|\d\s?LPM|TOOL ID|MICAP|DRAWING', w[0])) for w in ws)
+    words = printed(im)
+    long = [w for w in words if len(w[0]) >= 4]
+    tall = sum(w[4] - w[2] > 1.5 * (w[3] - w[1]) for w in long)
+    if tall > 0.5 * len(long):
+        turns = (cv2.ROTATE_90_COUNTERCLOCKWISE, cv2.ROTATE_90_CLOCKWISE)
+    elif good(words) < 2:
+        turns = (cv2.ROTATE_180,)
+    else:
+        return im, words
+    best = (0 if tall > 0.5 * len(long) else good(words), im, words)
+    for t in turns:
+        q = cv2.rotate(im, t)
+        ws = printed(q)
+        # 轉錯方向時字是倒的，雖然也是橫的但讀不出這些字
+        if good(ws) > best[0]:
+            best = (good(ws), q, ws)
+        if good(ws) >= 3:
+            break
+    return best[1], best[2]
+
+
 def read_number(text, score, post):
     """OCR 文字 → (米數字串, 是否存疑)；不是米數回傳 None。"""
     t = text.upper().replace(' ', '')
@@ -297,6 +321,8 @@ def tidy(t):
     t = re.sub(r"[°′’‘”“*'](?=\s|$|[A-Zx])", '"', t.replace('×', 'x').replace('内', '內')) if re.search(TUBE, t) else t
     t = re.sub(rf'({TUBE})(?!["\d/])', r'\1"', t)
     t = re.sub(rf'({TUBE}"|\b\d+mm)(?=[A-Za-z])(?!x\d)', r'\1 ', t)
+    # 氣源點後面的閥件符號 ⋈ 常被讀成 X、又、I 黏在尾巴
+    t = re.sub(rf'^((?:NG|BA|X?CDA|GN2|GO2|[AP](?:N2|O2|He|Ar))\s*(?:{TUBE}"|\d\dA)?)\s*[XxI|1又区><]{{1,3}}$', r'\1', t)
     t = re.sub(rf'^([A-Za-z0-9%/]*?[A-Za-z]\d?)({TUBE}"|(?:15|20|25|32|40|50|65)A)$', r'\1 \2', t)
     return re.sub(r'\bCI(?=F|\d|$)', 'Cl', t)
 
@@ -321,10 +347,10 @@ def raster_marks(im, words):
     hsv = cv2.cvtColor(im, cv2.COLOR_BGR2HSV)
     ink[cv2.dilate((hsv[..., 1] > 90).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0] = 0      # 彩色筆跡
 
-    def hose(e):
+    def hose(e, end):
         """終點左側、流量字下方那段：線圈橫著切會密集黑白交錯，一般管線不會。"""
         y, x = int(e['y']), e['x']
-        st = ink[y + 30:y + 58, int(x - 0.09 * W):int(x - 0.045 * W)].astype(np.int8)
+        st = ink[y + 30:max(y + 58, min(y + 78, int(end) - 18)), int(x - 0.09 * W):int(x - 0.045 * W)].astype(np.int8)     # 終點字有兩三行時會離線圈比較遠
         waves = (np.diff(st, axis=1) == 1).sum(axis=1)
         return int((waves >= st.shape[1] / 15).sum()) >= 5
     return panels, hose
@@ -389,7 +415,7 @@ def fill(pages, paths, log=lambda s: None, ready=lambda p: None):
         name = re.split(r'[\\/]', str(path))[-1]
         for n, im in enumerate(load_images(path), 1):
             log(f'辨識手寫：{name} 第 {n} 頁…')
-            words = printed(im)
+            im, words = upright(im)
             best = (0, None, None)
             for i, p in enumerate(pages):
                 if i in used or p['sg'] != (im.shape[1] < im.shape[0]):

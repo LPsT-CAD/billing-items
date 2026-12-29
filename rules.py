@@ -137,6 +137,11 @@ def price(row, book, opt):
         return code
 
     try:
+        if kind == '自訂':                 # 手動新增直接打項次：3-13、50、NG 1-4、SG 21
+            m = re.fullmatch(r'\s*(?:(BG|NG|BA|SG)\s*)?(\d+(?:-\d+)?)\s*', str(row.get('code', '')).upper())
+            if not m:
+                raise ValueError(f'項次看不懂：{row.get("code", "")}')
+            return ([(m[1] or 'BG', m[2], qty)] if qty else []), ''
         if kind == '門型架':
             code, n = need(book.gantry, '門型架')
             return ([('BG', code, n * qty)] if qty else []), ''
