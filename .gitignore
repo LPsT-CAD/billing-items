@@ -1,0 +1,8 @@
+# 只上傳程式碼；圖面、對照表、測試答案（真實案子的米數）、exe 都不上傳
+*
+!.gitignore
+!README.md
+!/*.py
+!/*.bat
+!/icon.ico
+!/valves.png
