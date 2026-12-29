@@ -168,7 +168,7 @@ def locate(page, im, ys, px, got=(), z=None):
         for where, n in [(None, 0)] + [('branch', b) for b in r.get('branches', [])]:
             m = next((m for m, t in got if t[0] is r and ((t[1] == 'branch' and t[2] == n) if where else t[1] != 'branch')), None)
             if m:
-                r['parts'].append(dict(box=tuple(int(v) for v in m['box']), text=m['val'][0]))
+                r['parts'].append(dict(box=tuple(int(v) for v in m['box']), text=m['val'][0], hand=True))
             elif r['epi'] is not None:
                 e = page['eps'][n if where else r['epi']]
                 y = ys[n if where else r['epi']] - 12

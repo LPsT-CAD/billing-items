@@ -692,7 +692,7 @@ class App(UpdateMixin, _Tk):
         cv.create_image(0, 0, image=self.photo, anchor='nw')
         cv.configure(scrollregion=(0, 0, small.shape[1], small.shape[0]))
         self.boxes, self.links, self.movable, self.held = [], {}, {}, None
-        busy = [[c * k for c in b] for r in p['rows'] if r['kind'] in NEED for b in r.get('boxes', [])]
+        busy = [[c * k for c in q['box']] for r in p['rows'] if r['kind'] in NEED for q in r.get('parts', []) if q.get('hand')]
         size = max(10, min(18, round(19 * k / z * 1.25)))
         # 圖上哪裡有字（印的、手寫的都算），擺數字格時盡量不要蓋到
         ink = cv2.integral((cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) < 170).astype(np.uint8))
@@ -716,8 +716,7 @@ class App(UpdateMixin, _Tk):
             v = self.vals[id(r)][n]
             color = RED if not v.get().strip() else ORANGE if r.get('doubt') else GREEN
             b = [c * k for c in r['boxes'][n]]
-            read = not r.get('manual') and bool(r['parts'][n].get('text') or r['parts'][n].get('seen'))     # 圖上有手寫才框起來
-            r['parts'][n]['seen'] = read
+            read = bool(r['parts'][n].get('hand'))           # 圖上有手寫才框起來
             mark = cv.create_rectangle(*b, outline=color, width=2, state='normal' if read else 'hidden')
             e = tk.Entry(cv, textvariable=v, font=(FONT[0], size, 'bold'), width=max(6, len(v.get()) + 1), justify='center', bd=0,
                          highlightthickness=2, highlightbackground=color, highlightcolor=BLUE, bg='#FFFDE7')
