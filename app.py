@@ -2,6 +2,7 @@
 """請款項次計算：CAD 單線圖 PDF（＋手寫掃描檔）→ 項次數量 → Excel"""
 import ctypes
 import os
+import shutil
 import sys
 import threading
 import tkinter as tk
@@ -20,6 +21,8 @@ from openpyxl.utils import get_column_letter
 import reader
 import rules
 import scan
+from updater import UpdateMixin
+from version import VERSION_TEXT
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -34,9 +37,24 @@ NEED = ('盤前', '盤後', 'NG', 'BA', 'SG')
 BLUE, GREEN, ORANGE, RED, GREY, BG = '#1F6FEB', '#1A7F37', '#E8710A', '#D32F2F', '#6B7280', '#F5F7FA'
 
 
+MINE = Path(os.environ.get('APPDATA', Path.home())) / 'billing-items' / '對照表.xlsx'
+
+
 def default_book():
-    """exe 旁邊的對照表優先，沒有才用內建的。"""
-    return next((p for p in (HERE / '對照表.xlsx', BUNDLE / '對照表.xlsx') if p.exists()), None)
+    """對照表是內部資料，不包在 exe 裡。先找程式旁邊的，再找這台電腦上次選過的。"""
+    return next((p for p in (HERE / '對照表.xlsx', MINE) if p.exists()), None)
+
+
+def remember_book(src):
+    """記住選過的對照表。旁邊已經有一份就換掉它（舊的留成 對照表_舊.xlsx），不然下次還是會讀到舊的。"""
+    src, beside = Path(src).resolve(), HERE / '對照表.xlsx'
+    to = beside if beside.exists() else MINE
+    if src == to.resolve():
+        return
+    to.parent.mkdir(parents=True, exist_ok=True)
+    if to.exists():
+        shutil.copyfile(to, to.with_name('對照表_舊.xlsx'))
+    shutil.copyfile(src, to)
 
 
 def code_label(b, c):
@@ -158,7 +176,7 @@ class Pill(tk.Label):
             self.draw()
 
 
-class App(_Tk):
+class App(UpdateMixin, _Tk):
     """三個畫面：1 放檔案 → 2 核對米數 → 3 結果"""
 
     def __init__(self):
@@ -169,7 +187,7 @@ class App(_Tk):
             pass
         super().__init__()
         z = self.z = self.winfo_fpixels('1i') / 96
-        self.title('請款項次統整')
+        self.title(f'請款項次統整 v{VERSION_TEXT}')
         if (BUNDLE / 'icon.ico').exists():
             self.iconbitmap(default=str(BUNDLE / 'icon.ico'))
         self.geometry(f'{min(int(1120 * z), self.winfo_screenwidth() - 40)}x{min(int(760 * z), self.winfo_screenheight() - 100)}+20+10')
@@ -189,9 +207,10 @@ class App(_Tk):
             self.drop_target_register(DND_FILES)
             self.dnd_bind('<<Drop>>', lambda e: self.add(self.tk.splitlist(e.data)))
         p = default_book()
-        if not p or not self.load_book(p):
-            messagebox.showwarning('對照表', '找不到對照表.xlsx，請按右上角「換對照表」選檔案。')
+        if p:
+            self.load_book(p)
         self.go(1)
+        self.init_updates()
 
     # ── 共用 ──
     def label(self, parent, text, size=11, color='#1F2937', bold=False, **kw):
@@ -219,6 +238,10 @@ class App(_Tk):
             if i < 3:
                 self.label(self.steps, '———', 9, '#CBD3DE', bg='white').pack(side='left', padx=8)
         self.button(self.steps, '換對照表', self.pick_book, size=10).pack(side='right', padx=12, pady=8)
+        self.b_update = self.button(self.steps, '檢查更新', self.update_clicked, size=10)
+        self.b_update.pack(side='right', pady=8)
+        if getattr(self, 'up_info', None):
+            self.draw_update()
         (self.page_drop, self.page_check, self.page_result)[step - 1]()
 
     # ── 1 放檔案 ──
@@ -232,13 +255,18 @@ class App(_Tk):
         self.big.pack()
         self.small = self.label(c, '可以一次拖好幾份（PDF 或圖片）', 12, GREY)
         self.small.pack(pady=int(12 * z))
-        self.b_pick = self.button(c, '或按這裡選檔案', self.pick, True, 14)
+        self.b_pick = self.button(c, '或按這裡選檔案' if self.book else '選對照表', self.pick if self.book else self.pick_book, True, 14)
         self.b_pick.pack(pady=int(10 * z))
+        if not self.book:                # 第一次用
+            self.big.config(text='第一次使用，請先選對照表')
+            self.small.config(text='向同事拿「對照表.xlsx」，選一次就會記住，之後更新程式也不用再選')
 
     def pick(self):
         self.add(filedialog.askopenfilenames(filetypes=[('掃描檔', '*.pdf *.jpg *.jpeg *.png')]))
 
     def add(self, paths):
+        if not self.book:
+            return messagebox.showwarning('對照表', '請先選對照表.xlsx，才能算項次。')
         paths = [str(p) for p in paths if str(p).lower().endswith(('.pdf', '.jpg', '.jpeg', '.png'))]
         have = {p['path'] for p in self.pages} | self.reading | set(self.queue)
         paths = [p for p in dict.fromkeys(paths) if p not in have]
@@ -749,9 +777,15 @@ class App(_Tk):
             return
         p = filedialog.askopenfilename(filetypes=[('Excel', '*.xlsx *.xlsm')])
         if p and self.load_book(p):
-            messagebox.showinfo('對照表', '已換成：' + Path(p).name)
-            if self.step == 3:
-                self.refresh()
+            try:
+                remember_book(p)
+            except OSError as e:
+                messagebox.showwarning('對照表', f'這次可以用，但沒辦法記住，下次要再選一次：{e}')
+            if self.step == 1:
+                self.go(1)
+            else:
+                messagebox.showinfo('對照表', '已換成：' + Path(p).name)
+                self.refresh() if self.step == 3 else self.show_codes()
 
 
 def selftest(out, paths):
@@ -769,6 +803,11 @@ def selftest(out, paths):
 
 
 if __name__ == '__main__':
+    try:                                 # 公司網路常會換憑證，用 Windows 的憑證清單
+        import truststore
+        truststore.inject_into_ssl()
+    except Exception:
+        pass
     if sys.argv[1:2] == ['--selftest']:
         selftest(sys.argv[2], sys.argv[3:])
         sys.exit()
