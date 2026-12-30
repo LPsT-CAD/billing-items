@@ -2,11 +2,10 @@
 """請款項次規則：項次全部從對照表 Excel 讀，改表格不用改程式。"""
 import math
 import re
+import unicodedata
 from dataclasses import dataclass
 
 import openpyxl
-
-P_GASES = ('PCDA', 'AN2', 'PN2', 'INC', 'AO2', 'PO2', 'AHE', 'PHE', 'AAR', 'PAR', 'XCDA')
 
 
 def norm_size(s):
@@ -39,64 +38,168 @@ class Options:
 POST_LIMIT = {'銅鑼': 6, '后里': 10}      # 盤後超過幾 M 開始算超長（2026-12 確認）
 
 
+def _text(v):
+    return unicodedata.normalize('NFKC', str(v if v is not None else '')).replace(' ', '').strip()
+
+
+def _is_size(v):
+    return bool(re.fullmatch(r'\d+/\d+"|\d+"|\d+A', norm_size(v)))
+
+
+def split_code(code):
+    """'68x2' → ('68', 2)：一個要請兩份。一般的 → (項次, 1)。"""
+    m = re.fullmatch(r'(\d+(?:-\d+)?)[xX*×](\d+)', _text(code))
+    return (m[1], int(m[2])) if m else (code, 1)
+
+
 class Book:
+    """對照表。不看工作表名稱和格子位置，找標題文字（氣體點數、盤前、超長、DV、NG、BA…）來讀。"""
+
     def __init__(self, path):
         wb = openpyxl.load_workbook(path, data_only=True)
-        try:
-            bg, sg, ng, mt = wb['BG'], wb['SG'], wb['NG、SG'], wb['材料']
-        except KeyError as e:
-            raise ValueError(f'對照表缺少工作表：{e}')
-        self.pre, self.post, self.post2, self.hose, self.over = {}, {}, {}, {}, {}
-        for r in range(3, 15):
-            size = norm_size(bg.cell(r, 5).value)
-            self.pre[size] = _code(bg.cell(r, 6).value)
-            self.post[size] = _code(bg.cell(r, 7).value)      # 1~10M
-            self.post2[size] = _code(bg.cell(r, 8).value)     # 16~20M
-            self.hose[size] = _code(bg.cell(r, 9).value)
-            self.over[size] = {'CDA': _code(bg.cell(r, 12).value), 'GN2': _code(bg.cell(r, 13).value),
-                               'GO2': _code(bg.cell(r, 14).value), 'P': _code(bg.cell(r, 15).value)}
-        for o in self.over.values():      # 內連的超長表格沒列；盤面項次和 P 類一樣，超長也照 P 類
-            o['內連EP'] = o['P']
-        self.points = {}
-        for r in range(3, 17):
-            if bg.cell(r, 2).value:
-                self.points[norm_gas(bg.cell(r, 2).value)] = bg.cell(r, 3).value
-        self.panel = {}
-        for r in range(22, 27):
-            self.panel[norm_size(bg.cell(r, 2).value)] = {
-                'CDA': _code(bg.cell(r, 3).value), 'GN2': _code(bg.cell(r, 4).value),
-                'GO2': _code(bg.cell(r, 5).value), 'P': _code(bg.cell(r, 6).value),
-                '內連EP': _code(bg.cell(r, 13).value)}
-        self.sg = {}
-        for name, c in (('EP', 3), ('COIL', 6), ('CT雙套管', 9), ('雙套管', 12)):
-            for r in range(4, 9):
-                self.sg[name, norm_size(sg.cell(r, 2).value)] = [_code(sg.cell(r, c + k).value) for k in range(3)]
-        self.ng = [_code(ng.cell(r, 4).value) for r in range(3, 7)]
-        self.ba = {norm_size(ng.cell(r, 3).value): [_code(ng.cell(r, c).value) for c in range(4, 8)] for r in (12, 13)}
-        self.valve = {}
-        for r in range(3, 15):
-            size = norm_size(mt.cell(r, 2).value)
-            for c, k in ((3, 'DV'), (4, 'BV'), (5, 'CV'), (6, '調壓閥')):
-                self.valve[k, size] = _code(mt.cell(r, c).value)
-        self.gantry = None                # 「門型架70*3」= 一座請 3 個項次 70
-        for row in mt.iter_rows(values_only=True):
-            for v in row:
-                m = re.search(r'門型架\s*(\d+)\s*[*xX×]\s*(\d+)', str(v or ''))
-                if m:
-                    self.gantry = (m[1], int(m[2]))
+        self.cells = [(ws, c.row, c.column, _text(c.value)) for ws in wb for row in ws.iter_rows() for c in row if c.value is not None]
+        self.pre, self.post, self.post2, self.hose, self.over, self.points, self.panel = {}, {}, {}, {}, {}, {}, {}
+        self.sg, self.ng, self.ng_over, self.ba, self.ba_over, self.ba_bv, self.valve, self.gantry = {}, [], None, {}, {}, {}, {}, None
+        missing = [name for name, read in (('氣體點數', self._points), ('盤前／盤後／超長', self._bg), ('盤面（panel）', self._panel),
+                                           ('SG', self._sg), ('NG', self._ng), ('BA', self._ba), ('材料（DV／BV／CV）', self._material)) if not read()]
+        del self.cells
+        if missing:
+            raise ValueError('這份表裡找不到：' + '、'.join(missing))
+
+    # ── 找標題 ──
+    def _find(self, pattern):
+        return [(ws, r, c, t) for ws, r, c, t in self.cells if re.search(pattern, t, re.I)]
+
+    @staticmethod
+    def _size_rows(ws, row, col):
+        """標題列下面連續的管徑 → [(列, 管徑)]"""
+        out = []
+        for r in range(row + 1, ws.max_row + 1):
+            if not _is_size(ws.cell(r, col).value):
+                if out:
+                    break
+                continue
+            out.append((r, norm_size(ws.cell(r, col).value)))
+        return out
+
+    @staticmethod
+    def _gas_columns(ws, row, col):
+        """標題右邊的氣體欄 → {氣體: 欄}。一格可能寫好幾種（AN2、PN2/INC、…）。"""
+        out = {}
+        for c in range(col + 1, ws.max_column + 1):
+            t = _text(ws.cell(row, c).value)
+            if not t:
+                continue
+            for g in re.split('[、,，/]', t):
+                if g:
+                    out.setdefault(norm_gas(g), c)
+        # 舊表的「【P】CDA、AN2…」和 CDA 欄都有 CDA，norm_gas 已經把【P】CDA 分開
+        return out
+
+    def _points(self):
+        for ws, r, c, _ in self._find('^氣體點數'):
+            for q in range(r + 1, ws.max_row + 1):
+                g, v = _text(ws.cell(q, c - 1).value), _code(ws.cell(q, c).value)
+                if not g or not v:
+                    break
+                for one in g.split('/'):
+                    self.points[norm_gas(one)] = v
+        return bool(self.points)
+
+    def _bg(self):
+        for ws, r, c, _ in self._find('^盤前/?1'):
+            head = {_text(ws.cell(r, q).value): q for q in range(1, ws.max_column + 1)}
+            sizes = [q for t, q in head.items() if t == '尺寸' and q < c]
+            rows = self._size_rows(ws, r, max(sizes) if sizes else c - 1)
+            for t, q in head.items():
+                into = self.pre if t.startswith('盤前1') else self.post if re.match('盤後1[~-]', t) else self.post2 if re.match('盤後1[1-9]', t) \
+                    else self.hose if '軟管' in t else None
+                if into is not None:
+                    into.update((size, _code(ws.cell(k, q).value)) for k, size in rows)
+        for ws, r, c, _ in self._find('^盤前/?後?超長|^盤前/後超長|^超長$'):
+            gases = self._gas_columns(ws, r, c)
+            if 'GN2' in gases:
+                for k, size in self._size_rows(ws, r, c):
+                    self.over[size] = {g: _code(ws.cell(k, q).value) for g, q in gases.items()}
+        return bool(self.pre and self.post and self.over)
+
+    def _panel(self):
+        for ws, r, c, _ in self._find('^panel$|^盤面$'):
+            gases = self._gas_columns(ws, r, c)
+            for k, size in self._size_rows(ws, r, c):
+                self.panel[size] = {g: _code(ws.cell(k, q).value) for g, q in gases.items()}
+        return bool(self.panel)
+
+    def _sg(self):
+        for name, pattern in (('EP', '^一般EP$'), ('COIL', 'CoilTube'), ('CT雙套管', '^CT雙套管'), ('雙套管', '^一般雙套管')):
+            for ws, r, c, _ in self._find(pattern):
+                sizes = [q for q in range(1, c) if _text(ws.cell(r + 1, q).value) == '尺寸']
+                if sizes:
+                    for k, size in self._size_rows(ws, r + 1, max(sizes)):
+                        self.sg[name, size] = [_code(ws.cell(k, c + i).value) for i in range(3)]
+        return bool(self.sg)
+
+    def _ng(self):
+        for ws, r, c, _ in self._find('^NG$'):
+            rows = []
+            for q in range(r + 1, ws.max_row + 1):
+                t, v = _text(ws.cell(q, c).value), _code(ws.cell(q, c + 1).value)
+                m = re.match(r'(\d+)[-~](\d+)M?$', t, re.I)
+                if m and v:
+                    rows.append((int(m[2]), v))
+                elif '超長' in t and v:
+                    self.ng_over = v
+                elif rows:
+                    break
+            if rows:
+                self.ng = sorted(rows)
+        return bool(self.ng)
+
+    def _ba(self):
+        for ws, r, c, _ in self._find('^BA$'):
+            h = next((q for q in range(r, r + 4) if _text(ws.cell(q, c).value) == '尺寸'), None)
+            if h is None:
+                continue
+            for k, size in self._size_rows(ws, h, c):
+                steps = []
+                for q in range(c + 1, ws.max_column + 1):
+                    t, v = _text(ws.cell(h, q).value), _code(ws.cell(k, q).value)
+                    m = re.match(r'(\d+)[-~](\d+)M?$', t, re.I)
+                    if m and v:
+                        steps.append((int(m[2]), v))
+                    elif '超長' in t:
+                        self.ba_over[size] = v
+                    elif 'BV' in t.upper():
+                        self.ba_bv[size] = v
+                self.ba[size] = sorted(steps)
+        return bool(self.ba)
+
+    def _material(self):
+        for ws, r, c, _ in self._find('^D\\.?V$'):
+            head = {_text(ws.cell(r, q).value).replace('.', '').upper(): q for q in range(1, ws.max_column + 1)}
+            if 'BV' not in head or '尺寸' not in head:
+                continue
+            for k, size in self._size_rows(ws, r, head['尺寸']):
+                for name in ('DV', 'BV', 'CV', '調壓閥'):
+                    if name in head:
+                        self.valve[name, size] = _code(ws.cell(k, head[name]).value)
+        for *_, t in self.cells:              # 「門型架70*3」= 一座請 3 個項次 70
+            m = re.search(r'門型架(\d+)[*xX×](\d+)', t)
+            if m:
+                self.gantry = (m[1], int(m[2]))
+        return bool(self.valve)
 
     # ── 氣體 ──
-    def family(self, gas):
-        g = norm_gas(gas)
-        if g in ('CDA', 'GN2', 'GO2', '內連EP'):
-            return g
-        return 'P' if g in P_GASES else None
+    def column(self, table, gas, size):
+        """某個表（盤面 / 超長）裡，這個氣體、管徑的項次。內連（VENT）沒有自己那欄時照 INC。"""
+        row, g = table.get(size, {}), norm_gas(gas)
+        if g == '內連EP':
+            return row.get('VENT-EP') or row.get('INC') or row.get('PN2')
+        return row.get(g)
 
     def point(self, gas):
         g = norm_gas(gas)
-        if g == '內連EP':
-            return self.points.get('VENT-EP')
-        return self.points.get(g) or (3 if g in P_GASES else None)
+        return self.points.get('VENT-EP' if g == '內連EP' else g)
 
 
 def parse_length(text):
@@ -129,7 +232,7 @@ def _extra(length, limit):
 def price(row, book, opt):
     """row: dict(kind, gas, size, length, qty) → ([(冊, 項次, 數量)], 說明)。說明不空白 = 要人看。"""
     kind, gas, size, qty = row['kind'], row.get('gas'), norm_size(row.get('size')), row.get('qty', 1)
-    fam, pt = book.family(gas), book.point(gas)
+    pt = book.point(gas)
 
     def need(code, what):
         if not code:
@@ -146,11 +249,17 @@ def price(row, book, opt):
             code, n = need(book.gantry, '門型架')
             return ([('BG', code, n * qty)] if qty else []), ''
         if kind == '調壓閥':               # 沒有盤面的管線才看；qty 0 = 沒有
-            return ([('BG', need(book.valve.get((kind, size)), f'{size} 調壓閥'), qty)] if qty else []), ''
+            code, n = split_code(need(book.valve.get((kind, size)), f'{size} 調壓閥'))
+            return ([('BG', code, n * qty)] if qty else []), ''
         if kind == '閥件':
-            return [('BG', need(book.valve.get((row['valve'], size)), f'{size} {row["valve"]}'), qty)], ''
+            g = norm_gas(gas)
+            if g in ('NG', 'BA'):          # NG 的閥件不另計；BA 的 B.V 看合約有沒有「BV材料」那欄
+                code = book.ba_bv.get(size) if g == 'BA' and row['valve'] == 'BV' else None
+                return ([('BA', code, qty)] if code else []), ''
+            code, n = split_code(need(book.valve.get((row['valve'], size)), f'{size} {row["valve"]}'))
+            return [('BG', code, n * qty)], ''
         if kind == '盤面':
-            return [('BG', need(book.panel.get(size, {}).get(fam), f'{gas} {size} 盤面'), qty)], ''
+            return [('BG', need(book.column(book.panel, gas, size), f'{gas} {size} 盤面'), qty)], ''
         if kind == '軟管':
             # 用末端尺寸；表格沒有的（6mm、8mm）照盤前的尺寸（進盤面前有變徑就用變小後的）
             code = book.hose.get(size) or book.hose.get(norm_size(row.get('pre_size')))
@@ -180,29 +289,27 @@ def price(row, book, opt):
             out = [('BG', f'{pt}-{need(base.get(size), size)}', qty * (1 + tees))]
             n = _extra(L, limit)
             if n:
-                out.append(('BG', need(book.over.get(size, {}).get(fam), f'{gas} {size} 超長'), n * qty))
+                out.append(('BG', need(book.column(book.over, gas, size), f'{gas} {size} 超長'), n * qty))
             return out, ''
         if kind == 'NG':
-            if L <= 50:
-                # 表格寫 1-15 / 15-29 / 30-50，中間的小數照整公尺歸類
-                i = 0 if L <= 15 else 1 if L < 30 else 2
-                return [('NG', need(book.ng[i], 'NG'), qty)], ''
-            out = [('NG', need(book.ng[2], 'NG'), qty)]
-            n = _extra(L, 50)
+            for hi, code in book.ng:                     # 級距照表格寫的
+                if L <= hi:
+                    return [('NG', code, qty)], ''
+            hi, code = book.ng[-1]
+            out, n = [('NG', code, qty)], _extra(L, hi)
             if n:
-                out.append(('NG', need(book.ng[3], 'NG 超長'), n * qty))
+                out.append(('NG', need(book.ng_over, 'NG 超長'), n * qty))
             return out, ''
         if kind == 'BA':
-            c7, c10, c20, over = book.ba.get(size, [None] * 4)
-            steps = [(m, c) for m, c in ((7, c7), (10, c10), (20, c20)) if c]
+            steps = book.ba.get(size)
             if not steps:
                 raise ValueError(f'對照表沒有 BA {size}')
-            for m, c in steps:
-                if L <= m:
-                    return [('BA', c, qty)], ''
+            for hi, code in steps:
+                if L <= hi:
+                    return [('BA', code, qty)], ''
             out, n = [('BA', steps[-1][1], qty)], _extra(L, steps[-1][0])
             if n:
-                out.append(('BA', need(over, f'BA {size} 超長'), n * qty))
+                out.append(('BA', need(book.ba_over.get(size), f'BA {size} 超長'), n * qty))
             return out, ''
         if kind == 'SG':
             a, b, over = book.sg.get((row['pipe'], size), (None, None, None))

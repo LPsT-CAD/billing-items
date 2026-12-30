@@ -47,16 +47,28 @@ def default_book():
     return next((p for p in (HERE / '對照表.xlsx', MINE) if p.exists()), None)
 
 
+def book_name():
+    """上次選的檔名。存的時候一律叫 對照表.xlsx，所以另外記原本的名字（兩份合約才分得出來）。"""
+    p = default_book()
+    try:
+        name, stamp = MINE.with_name('目前對照表.txt').read_text(encoding='utf-8').split('\n')[:2]
+        if p and str(p.stat().st_size) == stamp:      # 檔案被換掉就不能再用舊名字
+            return name
+    except (OSError, ValueError):
+        pass
+    return p.stem if p else ''
+
+
 def remember_book(src):
     """記住選過的對照表。旁邊已經有一份就換掉它（舊的留成 對照表_舊.xlsx），不然下次還是會讀到舊的。"""
     src, beside = Path(src).resolve(), HERE / '對照表.xlsx'
     to = beside if beside.exists() else MINE
-    if src == to.resolve():
-        return
-    to.parent.mkdir(parents=True, exist_ok=True)
-    if to.exists():
-        shutil.copyfile(to, to.with_name('對照表_舊.xlsx'))
-    shutil.copyfile(src, to)
+    MINE.parent.mkdir(parents=True, exist_ok=True)
+    if src != to.resolve():
+        if to.exists():
+            shutil.copyfile(to, to.with_name('對照表_舊.xlsx'))
+        shutil.copyfile(src, to)
+    MINE.with_name('目前對照表.txt').write_text(f'{src.stem}\n{to.stat().st_size}', encoding='utf-8')
 
 
 def kind_text(r):
@@ -113,10 +125,11 @@ def page_label(p):
     return f'{p["title"]} {"SG" if p["sg"] else "BG"} p{p["no"]}'
 
 
-def export(path, pages, book, opt):
+def export(path, pages, book, opt, book_file=''):
     wb = Workbook()
     ws, wd = wb.active, wb.create_sheet('明細')
     ws.title = '統整'
+    wb.properties.description = f'對照表：{book_file}' if book_file else ''
     head, fill = Font(bold=True), PatternFill('solid', fgColor='DDEBF7')
     ws.append(['項次', '個數'] + [page_label(p) for p in pages])
     per = [rules.totals(p['rows'], book, opt) for p in pages]
@@ -125,12 +138,16 @@ def export(path, pages, book, opt):
         n = ws.max_row + 1
         ws.append([code_label(*key), f'=SUM(C{n}:{last}{n})'] + [t.get(key) for t in per])
         ws.cell(n, 1).number_format = '@'
+    if book_file:                            # 兩份合約項次不同，寫清楚用哪一份
+        ws.cell(1, len(pages) + 4, f'對照表：{book_file}').font = Font(color='808080')
     wd.append(['圖面', '氣源點', '氣體', '終點', '項目', '管徑', '米數', '數量', '項次', '提醒'])
     for p in pages:
         for r in p['rows']:
             if r['kind'] in ('門型架', '調壓閥') and not r['qty']:
                 continue
             items, note = rules.price(r, book, opt)
+            if not items and not note:           # 例如 NG 的閥件，不另計
+                continue
             wd.append([page_label(p), r['src'], r['gas'], r['ep'], kind_text(r), r['size'], length_text(str(r['length'])) if r['kind'] in NEED else '',
                        r['qty'], codes_text(items), note])
     for s, w in ((ws, [12, 10] + [24] * len(pages)), (wd, [24, 26, 10, 24, 8, 8, 22, 6, 20, 34])):
@@ -324,8 +341,8 @@ class App(UpdateMixin, _Tk):
             self.drop_target_register(DND_FILES)
             self.dnd_bind('<<Drop>>', lambda e: self.add(self.tk.splitlist(e.data)))
         p = default_book()
-        if p:
-            self.load_book(p)
+        if p and self.load_book(p):
+            self.book_file = book_name()
         self.go(1)
         self.init_updates()
 
@@ -354,7 +371,8 @@ class App(UpdateMixin, _Tk):
             self.label(self.steps, t, 14, '#1F2937' if on else GREY, on, bg='white').pack(side='left')
             if i < 3:
                 self.label(self.steps, '———', 9, '#CBD3DE', bg='white').pack(side='left', padx=8)
-        self.button(self.steps, '換對照表', self.pick_book, size=10).pack(side='right', padx=12, pady=8)
+        name = getattr(self, 'book_file', '') if self.book else ''
+        self.button(self.steps, f'對照表：{name[:16]}　換' if name else '選對照表', self.pick_book, size=10).pack(side='right', padx=12, pady=8)
         self.b_update = self.button(self.steps, '檢查更新', self.update_clicked, size=10)
         self.b_update.pack(side='right', pady=8)
         if getattr(self, 'up_info', None):
@@ -1020,7 +1038,7 @@ class App(UpdateMixin, _Tk):
         if not p:
             return
         try:
-            export(p, self.pages, self.book, self.opt)
+            export(p, self.pages, self.book, self.opt, self.book_file)
         except PermissionError:
             messagebox.showerror('輸出失敗', '檔案開著，請先關掉 Excel 再輸出。')
             return
@@ -1031,8 +1049,11 @@ class App(UpdateMixin, _Tk):
         try:
             self.book = rules.Book(p)
             return True
+        except PermissionError:
+            messagebox.showerror('對照表', '這個檔案打不開，請先在 Excel 關掉它再試一次。')
+            return False
         except Exception as e:
-            messagebox.showerror('對照表', f'讀不到對照表：{e}')
+            messagebox.showerror('對照表', f'這份檔案不能當對照表，沒有換。\n\n{e}')
             return False
 
     def pick_book(self):
@@ -1040,15 +1061,17 @@ class App(UpdateMixin, _Tk):
             return
         p = filedialog.askopenfilename(filetypes=[('Excel', '*.xlsx *.xlsm')])
         if p and self.load_book(p):
+            self.book_file = Path(p).stem
             try:
                 remember_book(p)
             except OSError as e:
                 messagebox.showwarning('對照表', f'這次可以用，但沒辦法記住，下次要再選一次：{e}')
-            if self.step == 1:
-                self.go(1)
-            else:
-                messagebox.showinfo('對照表', '已換成：' + Path(p).name)
-                self.refresh() if self.step == 3 else self.show_codes()
+            self.keep()
+            view = self.at if self.step == 2 else None
+            self.go(self.step)                       # 重畫，項次馬上照新表算
+            if view is not None and self.pages:
+                self.show_page(view)
+            messagebox.showinfo('對照表', f'已換成：{self.book_file}')
 
 
 def selftest(out, paths):

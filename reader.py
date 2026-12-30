@@ -289,8 +289,6 @@ def parse_layout(lines, W, H, panels, coils, warn, regs=()):
                 warn(f'{s["gas"]} 管線中間只標 {b["size"]}，當作 {v}，請確認')
         for v in valves:
             s = owner(v['y'])
-            if s and s['gas'].upper() in ('NG', 'BA'):
-                continue     # NG、BA 的閥件手寫都沒有另計
             rows.append(dict(kind='閥件', gas=s['gas'] if s else '', src=s['id'] if s else '', size=v['size'],
                              valve=v['valve'], qty=v['qty'], length='', ep='SPARE' if v['spare'] else '', epi=None))
     marks = re.findall(r'門型架(?:\s*[xX*×]\s*(\d+))?', text)
