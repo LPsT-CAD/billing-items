@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """版本號。發新版：改 APP_VERSION → 打包 → 發 GitHub Release → 更新版本公告（Gist）。"""
-APP_VERSION = (2026, 12, 29, 3)
+APP_VERSION = (2026, 12, 30, 1)
 VERSION_TEXT = '.'.join(map(str, APP_VERSION))
 REPO = 'LPsT-CAD/billing-items'
 ASSET = 'billing-items.zip'
