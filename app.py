@@ -44,7 +44,8 @@ MINE = Path(os.environ.get('APPDATA', Path.home())) / 'billing-items' / '對照�
 
 def default_book():
     """對照表是內部資料，不包在 exe 裡。先找程式旁邊的，再找這台電腦上次選過的。"""
-    return next((p for p in (HERE / '對照表.xlsx', MINE) if p.exists()), None)
+    beside = [HERE / '對照表.xlsx'] + ([] if getattr(sys, 'frozen', False) else [HERE.parent / '對照表.xlsx'])   # 原始碼放在「程式」裡，表在上一層
+    return next((p for p in beside + [MINE] if p.exists()), None)
 
 
 def book_name():
